@@ -184,3 +184,75 @@ func liveWorkbenchUsesDirectPostgresThenClearsFailedReplacement() async throws {
     let read = QueryResult.transactional(columns: [], rows: [], rowsAffected: nil, truncated: true, allowWrites: false, durationMS: 1)
     #expect(ResultSummary.notices(for: read) == ["Zeilengrenze erreicht"])
 }
+
+/// What the workspace shows: `ResultView` only exists while the model holds a result.
+@MainActor
+private func shownNotices(_ model: WorkbenchModel) -> [String] { model.result.map(ResultSummary.notices) ?? [] }
+
+/// Opens a local file and puts a discarded-writes result on screen. Only PostgreSQL and MySQL produce
+/// such a result, so it is injected; what follows is a real run of the model.
+@MainActor
+private func modelShowingDiscardedNotice(in directory: URL) async throws -> WorkbenchModel {
+    let model = WorkbenchModel(localRoot: directory)
+    model.createLocal()
+    await model.operation?.value
+    try #require(model.fileName != nil)
+    model.result = QueryResult.transactional(columns: [], rows: [], rowsAffected: nil, truncated: true, allowWrites: true, durationMS: 1)
+    try #require(shownNotices(model).contains { $0.contains("Änderungen verworfen") })
+    return model
+}
+
+@MainActor
+@Test func discardedNoticeIsGoneAfterNextNormalResult() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let model = try await modelShowingDiscardedNotice(in: directory)
+    model.sql = "SELECT 1"
+    model.execute()
+    await model.operation?.value
+    #expect(model.error == nil && model.result?.rows.count == 1)
+    #expect(shownNotices(model).isEmpty)
+    await model.database.close()
+}
+
+@MainActor
+@Test func discardedNoticeIsGoneAfterFailedQuery() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let model = try await modelShowingDiscardedNotice(in: directory)
+    model.sql = "SELECT * FROM missing_table"
+    model.execute()
+    await model.operation?.value
+    #expect(model.error != nil)
+    #expect(shownNotices(model).isEmpty)
+    await model.database.close()
+}
+
+@MainActor
+@Test func discardedNoticeIsGoneAfterCancellation() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let model = try await modelShowingDiscardedNotice(in: directory)
+    model.sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n"
+    model.execute()
+    #expect(model.busy && shownNotices(model).isEmpty)
+    try await Task.sleep(for: .milliseconds(100))
+    model.operation?.cancel()
+    await model.operation?.value
+    #expect(model.error == DatabaseError.canceled.localizedDescription && !model.busy)
+    #expect(shownNotices(model).isEmpty)
+    await model.database.close()
+}
+
+@MainActor
+@Test func discardedNoticeIsGoneAfterNewRunWithoutRows() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let model = try await modelShowingDiscardedNotice(in: directory)
+    model.sql = "SELECT 1 WHERE 0"
+    model.execute()
+    await model.operation?.value
+    #expect(model.error == nil && model.result?.rows.isEmpty == true)
+    #expect(shownNotices(model).isEmpty)
+    await model.database.close()
+}
